@@ -21,24 +21,34 @@ from ntl_gm.metrics import evaluate_predictions
 from ntl_gm.models.llm_lora import CausalLLMAuthorshipClassifier, LoRABackboneConfig
 
 
+def _get_compute_dtype():
+    import torch
+
+    if torch.cuda.is_available() and torch.cuda.is_bf16_supported():
+        return torch.bfloat16
+    return torch.float16
+
+
 def _build_lora_model(cfg: LoRABackboneConfig, load_in_4bit: bool = False):
     import torch
     from peft import LoraConfig, get_peft_model
     from transformers import AutoModel, BitsAndBytesConfig
 
+    compute_dtype = _get_compute_dtype()
     bnb_cfg = None
     if load_in_4bit:
         bnb_cfg = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_quant_type="nf4",
-            bnb_4bit_compute_dtype=torch.bfloat16,
+            bnb_4bit_compute_dtype=compute_dtype,
             bnb_4bit_use_double_quant=True,
         )
 
     base = AutoModel.from_pretrained(
         cfg.model_name_or_path,
-        torch_dtype=torch.bfloat16 if not load_in_4bit else None,
+        torch_dtype=compute_dtype if not load_in_4bit else None,
         quantization_config=bnb_cfg,
+        device_map="auto" if torch.cuda.is_available() else None,
         trust_remote_code=True,
     )
     if hasattr(base, "gradient_checkpointing_enable"):
@@ -63,7 +73,8 @@ def train_two_stage(
     external_parquet: Optional[str] = None,
     truncate_layers: int = 24,
     max_length: int = 384,
-    batch_size: int = 8,
+    batch_size: int = 4,
+    grad_accum_steps: int = 2,
     lr_stage1: float = 1.5e-4,
     lr_stage2: float = 5e-5,
     epochs_stage1: int = 1,
@@ -124,25 +135,33 @@ def train_two_stage(
         ds1 = TextDataset(ext_df["text"].tolist(), ext_y)
         dl1 = DataLoader(ds1, batch_size=batch_size, shuffle=True, num_workers=2, pin_memory=True)
 
-        model = _build_lora_model(cfg, load_in_4bit=load_in_4bit).to(device)
-        opt = torch.optim.AdamW(model.parameters(), lr=lr_stage1, weight_decay=0.01)
-        sched = get_cosine_schedule_with_warmup(opt, num_warmup_steps=50, num_training_steps=len(dl1) * epochs_stage1)
+        model = _build_lora_model(cfg, load_in_4bit=load_in_4bit)
+        opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=lr_stage1, weight_decay=0.01)
+        sched = get_cosine_schedule_with_warmup(opt, num_warmup_steps=50, num_training_steps=max(len(dl1) * epochs_stage1 // grad_accum_steps, 1))
+        compute_dtype = _get_compute_dtype()
+        scaler = torch.cuda.amp.GradScaler(enabled=(compute_dtype == torch.float16 and torch.cuda.is_available()))
 
         model.train()
         for ep in range(epochs_stage1):
-            for batch in dl1:
-                opt.zero_grad(set_to_none=True)
-                out = model(
-                    input_ids=batch["input_ids"].to(device),
-                    attention_mask=batch["attention_mask"].to(device),
-                    labels=batch["labels"].to(device),
-                )
-                out["loss"].backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                opt.step()
-                sched.step()
-        torch.save(model.state_dict(), stage1_ckpt)
-        print(f"[Stage 1] Saved checkpoint -> {stage1_ckpt}")
+            opt.zero_grad(set_to_none=True)
+            for step, batch in enumerate(dl1, 1):
+                with torch.cuda.amp.autocast(enabled=torch.cuda.is_available(), dtype=compute_dtype):
+                    out = model(
+                        input_ids=batch["input_ids"].to(device),
+                        attention_mask=batch["attention_mask"].to(device),
+                        labels=batch["labels"].to(device),
+                    )
+                    loss = out["loss"] / grad_accum_steps
+                scaler.scale(loss).backward()
+                if step % grad_accum_steps == 0 or step == len(dl1):
+                    scaler.unscale_(opt)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    scaler.step(opt)
+                    scaler.update()
+                    opt.zero_grad(set_to_none=True)
+                    sched.step()
+        torch.save(model.trainable_state_dict(), stage1_ckpt)
+        print(f"[Stage 1] Saved trainable-only checkpoint (~40MB) -> {stage1_ckpt}")
 
     # Stage 2: 5-Fold Prompt-Grouped Fine-Tuning on Official train.csv
     oof_probs = np.zeros((len(train_df), NUM_CLASSES), dtype=np.float64)
@@ -157,37 +176,45 @@ def train_two_stage(
 
     for fold, (tr_idx, va_idx) in enumerate(splits):
         print(f"\n[Stage 2 | Fold {fold}] Fine-tuning on {len(tr_idx)} official passages...")
-        model = _build_lora_model(cfg, load_in_4bit=load_in_4bit).to(device)
+        model = _build_lora_model(cfg, load_in_4bit=load_in_4bit)
         if stage1_ckpt.exists():
-            model.load_state_dict(torch.load(stage1_ckpt, map_location=device), strict=False)
+            model.load_state_dict(torch.load(stage1_ckpt, map_location="cpu"), strict=False)
 
         ds_tr = TextDataset([texts[i] for i in tr_idx], y[tr_idx])
         ds_va = TextDataset([texts[i] for i in va_idx], y[va_idx])
         dl_tr = DataLoader(ds_tr, batch_size=batch_size, shuffle=True, num_workers=2, pin_memory=True)
         dl_va = DataLoader(ds_va, batch_size=batch_size * 2, shuffle=False, num_workers=2, pin_memory=True)
 
-        opt = torch.optim.AdamW(model.parameters(), lr=lr_stage2, weight_decay=0.01)
-        sched = get_cosine_schedule_with_warmup(opt, num_warmup_steps=20, num_training_steps=len(dl_tr) * epochs_stage2)
+        opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=lr_stage2, weight_decay=0.01)
+        sched = get_cosine_schedule_with_warmup(opt, num_warmup_steps=20, num_training_steps=max(len(dl_tr) * epochs_stage2 // grad_accum_steps, 1))
+        compute_dtype = _get_compute_dtype()
+        scaler = torch.cuda.amp.GradScaler(enabled=(compute_dtype == torch.float16 and torch.cuda.is_available()))
 
         best_ba = -1.0
         best_probs = None
         for ep in range(epochs_stage2):
             model.train()
-            for batch in dl_tr:
-                opt.zero_grad(set_to_none=True)
-                out = model(
-                    input_ids=batch["input_ids"].to(device),
-                    attention_mask=batch["attention_mask"].to(device),
-                    labels=batch["labels"].to(device),
-                )
-                out["loss"].backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                opt.step()
-                sched.step()
+            opt.zero_grad(set_to_none=True)
+            for step, batch in enumerate(dl_tr, 1):
+                with torch.cuda.amp.autocast(enabled=torch.cuda.is_available(), dtype=compute_dtype):
+                    out = model(
+                        input_ids=batch["input_ids"].to(device),
+                        attention_mask=batch["attention_mask"].to(device),
+                        labels=batch["labels"].to(device),
+                    )
+                    loss = out["loss"] / grad_accum_steps
+                scaler.scale(loss).backward()
+                if step % grad_accum_steps == 0 or step == len(dl_tr):
+                    scaler.unscale_(opt)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    scaler.step(opt)
+                    scaler.update()
+                    opt.zero_grad(set_to_none=True)
+                    sched.step()
 
             model.eval()
             va_logits = []
-            with torch.no_grad():
+            with torch.no_grad(), torch.cuda.amp.autocast(enabled=torch.cuda.is_available(), dtype=compute_dtype):
                 for batch in dl_va:
                     out = model(
                         input_ids=batch["input_ids"].to(device),
@@ -202,15 +229,15 @@ def train_two_stage(
             if rep.balanced_accuracy > best_ba:
                 best_ba = rep.balanced_accuracy
                 best_probs = probs
-                torch.save(model.state_dict(), out_dir / f"fold{fold}_best.pt")
+                torch.save(model.trainable_state_dict(), out_dir / f"fold{fold}_best.pt")
 
         oof_probs[va_idx] = best_probs
 
         if dl_te is not None and test_probs is not None:
-            model.load_state_dict(torch.load(out_dir / f"fold{fold}_best.pt", map_location=device))
+            model.load_state_dict(torch.load(out_dir / f"fold{fold}_best.pt", map_location="cpu"), strict=False)
             model.eval()
             te_logits = []
-            with torch.no_grad():
+            with torch.no_grad(), torch.cuda.amp.autocast(enabled=torch.cuda.is_available(), dtype=compute_dtype):
                 for batch in dl_te:
                     out = model(
                         input_ids=batch["input_ids"].to(device),

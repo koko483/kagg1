@@ -74,7 +74,8 @@ if TORCH_AVAILABLE:
             hidden_size = int(self.backbone.config.hidden_size)
             self.layer_weights = nn.Parameter(torch.zeros(cfg.pool_last_k_layers))
             self.norm = nn.LayerNorm(hidden_size * 2)
-            self.dropout = nn.Dropout(cfg.head_dropout)
+            # Multi-Sample Dropout (5 parallel masks) for stronger generalization on 2,699 official rows
+            self.dropouts = nn.ModuleList([nn.Dropout(cfg.head_dropout) for _ in range(5)])
             self.classifier = nn.Linear(hidden_size * 2, cfg.num_classes)
 
         def _maybe_truncate_layers(self, truncate_layers: Optional[int]) -> None:
@@ -118,8 +119,12 @@ if TORCH_AVAILABLE:
             label_smoothing: float = 0.05,
         ) -> dict[str, torch.Tensor]:
             emb = self.extract_embedding(input_ids, attention_mask)
-            logits = self.classifier(self.dropout(emb))
+            logits = torch.stack([self.classifier(dp(emb)) for dp in self.dropouts], dim=0).mean(dim=0)
             out: dict[str, torch.Tensor] = {"logits": logits, "embedding": emb}
             if labels is not None:
                 out["loss"] = F.cross_entropy(logits, labels, label_smoothing=label_smoothing)
             return out
+
+        def trainable_state_dict(self) -> dict[str, torch.Tensor]:
+            """Return ONLY trainable LoRA + head weights (~40MB instead of 14GB)."""
+            return {k: v.detach().cpu() for k, v in self.named_parameters() if v.requires_grad}
