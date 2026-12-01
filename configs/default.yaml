@@ -1,0 +1,63 @@
+competition:
+  name: "name-that-llm"
+  metric: "balanced_accuracy"
+  num_classes: 18
+  n_folds: 5
+  seed: 42
+
+data:
+  train_path: "/kaggle/input/competitions/name-that-llm/train.csv"
+  test_path: "/kaggle/input/competitions/name-that-llm/test.csv"
+  external_pool_path: "/kaggle/input/ntl-external-pool/pool.parquet"
+  min_words: 35
+  max_words: 275
+  kish_ess_cap_per_model: 4000
+  strip_markdown: true
+  flatten_paragraphs: true
+
+backbones:
+  - name: "qwen3_14b_lora"
+    hf_path: "/kaggle/input/qwen-3/transformers/14b-base/1"
+    truncate_layers: 27
+    pool_last_k_layers: 8
+    mask_attention_sink: true
+    lora_r: 16
+    lora_alpha: 32
+    max_length: 384
+    weight: 0.30
+  - name: "qwen25_14b_lora"
+    hf_path: "/kaggle/input/qwen2.5/transformers/14b/1"
+    truncate_layers: 32
+    pool_last_k_layers: 8
+    mask_attention_sink: true
+    lora_r: 16
+    lora_alpha: 32
+    max_length: 384
+    weight: 0.25
+  - name: "qwen3_8b_lora"
+    hf_path: "/kaggle/input/qwen-3/transformers/8b-base/1"
+    truncate_layers: 24
+    pool_last_k_layers: 8
+    mask_attention_sink: true
+    lora_r: 16
+    lora_alpha: 32
+    max_length: 384
+    weight: 0.20
+  - name: "deberta_v3_large"
+    hf_path: "/kaggle/input/deberta-v3-large"
+    max_length: 384
+    weight: 0.12
+  - name: "multiview_svc"
+    weight: 0.13
+
+inference:
+  cluster_distance_threshold: 0.91
+  min_cluster_size_for_twin: 4
+  min_cluster_size_for_hungarian: 12
+  max_cluster_size_for_hungarian: 18
+  twin_weight: 0.35
+  gaussian_weight: 0.20
+  sibling_specialist_weight: 0.15
+  sinkhorn_alpha: 0.65
+  sinkhorn_iters: 50
+  enable_typography_guards: true
