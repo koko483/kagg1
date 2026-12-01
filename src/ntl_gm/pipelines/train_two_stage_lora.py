@@ -32,7 +32,7 @@ def _get_compute_dtype():
 def _build_lora_model(cfg: LoRABackboneConfig, load_in_4bit: bool = False):
     import torch
     from peft import LoraConfig, get_peft_model
-    from transformers import AutoModel, BitsAndBytesConfig
+    from transformers import AutoModel, AutoModelForCausalLM, BitsAndBytesConfig
 
     compute_dtype = _get_compute_dtype()
     bnb_cfg = None
@@ -44,13 +44,17 @@ def _build_lora_model(cfg: LoRABackboneConfig, load_in_4bit: bool = False):
             bnb_4bit_use_double_quant=True,
         )
 
-    base = AutoModel.from_pretrained(
-        cfg.model_name_or_path,
+    load_kwargs = dict(
         torch_dtype=compute_dtype if not load_in_4bit else None,
         quantization_config=bnb_cfg,
         device_map="auto" if torch.cuda.is_available() else None,
         trust_remote_code=True,
     )
+    try:
+        base = AutoModel.from_pretrained(cfg.model_name_or_path, **load_kwargs)
+    except ValueError:
+        # Legacy Qwen 1.0 (QWenConfig) only registers AutoModelForCausalLM
+        base = AutoModelForCausalLM.from_pretrained(cfg.model_name_or_path, **load_kwargs)
     if hasattr(base, "gradient_checkpointing_enable"):
         base.gradient_checkpointing_enable()
 
