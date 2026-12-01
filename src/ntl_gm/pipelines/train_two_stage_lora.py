@@ -59,6 +59,7 @@ def train_two_stage(
     model_path: str,
     train_csv: str,
     output_dir: str,
+    test_csv: Optional[str] = None,
     external_parquet: Optional[str] = None,
     truncate_layers: int = 24,
     max_length: int = 384,
@@ -146,6 +147,13 @@ def train_two_stage(
     # Stage 2: 5-Fold Prompt-Grouped Fine-Tuning on Official train.csv
     oof_probs = np.zeros((len(train_df), NUM_CLASSES), dtype=np.float64)
     texts = train_df["text"].astype(str).tolist()
+    test_df = pd.read_csv(test_csv) if test_csv and Path(test_csv).exists() else None
+    test_probs = np.zeros((len(test_df), NUM_CLASSES), dtype=np.float64) if test_df is not None else None
+    dl_te = (
+        DataLoader(TextDataset(test_df["text"].astype(str).tolist()), batch_size=batch_size * 2, shuffle=False, num_workers=2)
+        if test_df is not None
+        else None
+    )
 
     for fold, (tr_idx, va_idx) in enumerate(splits):
         print(f"\n[Stage 2 | Fold {fold}] Fine-tuning on {len(tr_idx)} official passages...")
@@ -198,7 +206,25 @@ def train_two_stage(
 
         oof_probs[va_idx] = best_probs
 
+        if dl_te is not None and test_probs is not None:
+            model.load_state_dict(torch.load(out_dir / f"fold{fold}_best.pt", map_location=device))
+            model.eval()
+            te_logits = []
+            with torch.no_grad():
+                for batch in dl_te:
+                    out = model(
+                        input_ids=batch["input_ids"].to(device),
+                        attention_mask=batch["attention_mask"].to(device),
+                    )
+                    te_logits.append(out["logits"].float().cpu().numpy())
+            t_np = np.vstack(te_logits)
+            t_exp = np.exp(t_np - t_np.max(axis=1, keepdims=True))
+            test_probs += (t_exp / t_exp.sum(axis=1, keepdims=True)) / float(len(splits))
+
     np.save(out_dir / "oof_probs.npy", oof_probs)
+    if test_probs is not None:
+        np.save(out_dir / "test_probs.npy", test_probs)
+        print(f"Saved test probabilities -> {out_dir / 'test_probs.npy'}")
     final_rep = evaluate_predictions(y, np.argmax(oof_probs, axis=1), probs=oof_probs)
     print("\n=== FULL 5-FOLD OOF REPORT ===")
     print(final_rep.summary_str())
@@ -208,6 +234,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--model-path", required=True)
     parser.add_argument("--train-csv", required=True)
+    parser.add_argument("--test-csv", default=None)
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--external-parquet", default=None)
     parser.add_argument("--truncate-layers", type=int, default=24)
@@ -216,6 +243,7 @@ if __name__ == "__main__":
     train_two_stage(
         model_path=args.model_path,
         train_csv=args.train_csv,
+        test_csv=args.test_csv,
         output_dir=args.output_dir,
         external_parquet=args.external_parquet,
         truncate_layers=args.truncate_layers,
